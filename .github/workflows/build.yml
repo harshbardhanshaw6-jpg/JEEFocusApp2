@@ -209,9 +209,11 @@ jobs:
           class FocusAccessibilityService : AccessibilityService() {
               private var unlockReceiver: BroadcastReceiver? = null
               private var lastBlockedTime = 0L
+              private var serviceStartTime = 0L
 
               private val blockedNativeApps = setOf(
                   "com.google.android.youtube", "com.instagram.android",
+                  "com.instagram.barcelona", "com.twitter.android",
                   "com.zhiliaoapp.musically", "com.ss.android.ugc.trill",
                   "com.snapchat.android", "com.facebook.katana", "com.reddit.frontpage"
               )
@@ -222,6 +224,7 @@ jobs:
               )
               private val blockedKeywords = listOf(
                   "youtube.com", "m.youtube.com", "youtu.be", "instagram.com",
+                  "facebook.com", "reddit.com", "x.com", "twitter.com", "snapchat.com",
                   "pornhub", "xvideos", "xnxx", "xhamster", "redtube", "youporn",
                   "spankbang", "onlyfans", "chaturbate", "stripchat", "brazzers",
                   "eporner", "hqporner", "porn", "xxx"
@@ -235,6 +238,7 @@ jobs:
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
+                  serviceStartTime = System.currentTimeMillis()
                   if (unlockReceiver == null) {
                       unlockReceiver = object : BroadcastReceiver() {
                           override fun onReceive(c: Context, i: Intent) {
@@ -250,6 +254,136 @@ jobs:
                   }
               }
 
+              private fun checkMorningQuote(c: Context) {
+                  val p = c.getSharedPreferences("jee_ascend_user_db_v5", Context.MODE_PRIVATE)
+                  val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                  if (p.getString("last_morning_quote_date", "") != today) {
+                      p.edit().putString("last_morning_quote_date", today).apply()
+                      c.startActivity(Intent(c, MainActivity::class.java).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                          putExtra("MORNING_UNLOCK_QUOTE", true)
+                      })
+                  }
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  val pkg = event?.packageName?.toString() ?: return
+                  val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                  if (kg?.isKeyguardLocked == false) checkMorningQuote(this)
+
+                  if (pkg == applicationContext.packageName || pkg.contains("inputmethod") ||
+                      pkg.contains("keyboard") || pkg.contains("launcher") ||
+                      pkg.contains("permissioncontroller") || pkg.contains("systemui")) return
+
+                  // 1. Anti-Tamper Protection (starts 3 seconds after enabling Accessibility)
+                  if (System.currentTimeMillis() - serviceStartTime > 3000L &&
+                      (pkg.contains("settings") || pkg.contains("installer") ||
+                       pkg.contains("appdetail") || pkg.contains("safecenter") ||
+                       pkg.contains("securitycenter"))
+                  ) {
+                      val root = rootInActiveWindow
+                      if (root != null) {
+                          val sb = StringBuilder()
+                          collectWindowText(root, sb, 0)
+                          val txt = sb.toString()
+                          val mentionsApp = txt.contains("jee focus shield") ||
+                                  txt.contains("jee ascend") ||
+                                  txt.contains("com.harsh.jeeprep.tracker")
+                          val tamperAction = txt.contains("force stop") ||
+                                  txt.contains("uninstall") ||
+                                  txt.contains("shortcut") ||
+                                  txt.contains("clear data") ||
+                                  txt.contains("clear storage") ||
+                                  txt.contains("turn off") ||
+                                  txt.contains("deactivate") ||
+                                  txt.contains("stop service") ||
+                                  txt.contains("use jee focus")
+                          if (mentionsApp && tamperAction) {
+                              performGlobalAction(GLOBAL_ACTION_BACK)
+                              redirectHome("24/7 JEE Lock Active: Cannot disable or uninstall!")
+                              return
+                          }
+                      }
+                  }
+
+                  val p = getSharedPreferences("jee_ascend_user_db_v5", Context.MODE_PRIVATE)
+                  val focusActive = p.getLong("focus_end_ms", 0L) > System.currentTimeMillis()
+
+                  // 2. Hardcore Focus Timer (1h-5h): Only Phone Calls & JEE Ascend allowed
+                  if (focusActive) {
+                      val isCall = callPackages.contains(pkg) || pkg.contains("dialer") ||
+                              pkg.contains("incall") || pkg.contains("telecom") || pkg.contains("phone")
+                      if (!isCall) {
+                          redirectHome("Focus Mode Active! Only Phone Calls & JEE Ascend allowed.")
+                          return
+                      }
+                  }
+
+                  // 3. Permanent 24/7 Social & Adult Blocker (Always ON, cannot be toggled off)
+                  if (blockedNativeApps.contains(pkg)) {
+                      redirectHome("24/7 JEE Lock: Distracting app blocked!")
+                      return
+                  }
+                  if (browsers.contains(pkg) || pkg.contains("browser") || pkg.contains("chrome")) {
+                      val root = rootInActiveWindow ?: return
+                      val custom = (p.getString("custom_blocked_sites", "") ?: "")
+                          .split(",").map { it.trim().lowercase() }.filter { it.length >= 3 }
+                      val kwList = blockedKeywords + custom
+                      val hit = findUrlBarMatch(root, kwList)
+                      if (hit != null) {
+                          val now = System.currentTimeMillis()
+                          if (now - lastBlockedTime > 1400L) {
+                              lastBlockedTime = now
+                              performGlobalAction(GLOBAL_ACTION_BACK)
+                              Handler(Looper.getMainLooper()).postDelayed({
+                                  Toast.makeText(applicationContext, "24/7 Lock: Blocked '$hit'", Toast.LENGTH_SHORT).show()
+                              }, 150)
+                          }
+                      }
+                  }
+              }
+
+              private fun collectWindowText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
+                  if (node == null || depth > 12 || sb.length > 4000) return
+                  node.text?.let { sb.append(it.toString().lowercase()).append(' ') }
+                  node.contentDescription?.let { sb.append(it.toString().lowercase()).append(' ') }
+                  for (i in 0 until node.childCount) {
+                      collectWindowText(node.getChild(i), sb, depth + 1)
+                  }
+              }
+
+              private fun findUrlBarMatch(n: AccessibilityNodeInfo?, kwList: List<String>): String? {
+                  if (n == null) return null
+                  val id = n.viewIdResourceName?.lowercase() ?: ""
+                  if (id.contains("url_bar") || id.contains("omnibox") || id.contains("location_bar") ||
+                      id.contains("address_bar") || id.contains("mozac_browser_toolbar_url")) {
+                      val t = n.text?.toString()?.lowercase()?.trim() ?: ""
+                      if (t.isNotEmpty() && !t.contains("search or type") && !t.contains("search google")) {
+                          for (kw in kwList) if (t.contains(kw)) return kw
+                      }
+                  }
+                  for (i in 0 until n.childCount) {
+                      val m = findUrlBarMatch(n.getChild(i), kwList)
+                      if (m != null) return m
+                  }
+                  return null
+              }
+
+              private fun redirectHome(msg: String) {
+                  val now = System.currentTimeMillis()
+                  if (now - lastBlockedTime < 1300L) return
+                  lastBlockedTime = now
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+                      startActivity(Intent(applicationContext, MainActivity::class.java).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                      })
+                  }, 200)
+              }
+
+              override fun onInterrupt() {}
+          }
               private fun checkMorningQuote(c: Context) {
                   val p = c.getSharedPreferences("jee_ascend_user_db_v5", Context.MODE_PRIVATE)
                   val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -2222,36 +2356,50 @@ jobs:
                   contentCol.addView(profCard)
 
                   val shieldCard = cardBox()
-                  shieldCard.addView(badgeLabel("🛡️ ADMINISTRATIVE & CHROME KEYWORD SHIELD", "#00E5A3"))
+                  shieldCard.addView(badgeLabel("🛡️ 24/7 UNLOCKABLE SHIELD (PERMANENT)", "#00E5A3"))
                   val accOn = isAccEnabled()
-                  val shOn = prefs.getBoolean("always_shield_enabled", true)
 
                   shieldCard.addView(priBtn(
-                      if (accOn) "✓ Accessibility Shield Permission: ACTIVE" else "⚠️ Step 1: Enable Accessibility Shield",
+                      if (accOn) "✓ Accessibility Shield: LOCKED ACTIVE" else "⚠️ Step 1: Enable Accessibility Shield",
                       if (accOn) "#10B981" else "#EF4444"
                   ) {
-                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                      Toast.makeText(this, "Turn ON 'JEE Focus Shield'", Toast.LENGTH_LONG).show()
+                      if (!accOn) {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                          Toast.makeText(this, "Turn ON 'JEE Focus Shield' to activate permanent 24/7 lock", Toast.LENGTH_LONG).show()
+                      } else {
+                          Toast.makeText(this, "24/7 Shield is permanently locked ON.", Toast.LENGTH_SHORT).show()
+                      }
                   })
 
                   shieldCard.addView(priBtn(
-                      if (shOn) "✓ 24/7 Social & Adult Keyword Filter: ON (Chrome Allowed)" else "Enable 24/7 Social & Adult Keyword Filter",
-                      if (shOn) "#6C47FF" else "#334155"
+                      "🔒 24/7 Social & Adult Blocker: LOCKED ON",
+                      "#6C47FF"
                   ) {
-                      prefs.edit().putBoolean("always_shield_enabled", !shOn).apply()
-                      renderScreen(false, true)
+                      Toast.makeText(this, "Cannot be disabled! Stay locked in.", Toast.LENGTH_SHORT).show()
                   })
 
-                  val kwIn = editBox("Extra blocked keywords in Chrome (comma-separated)").apply {
-                      setText(prefs.getString("custom_blocked_sites", "youtube.com, instagram.com, netflix.com, reddit.com"))
-                  }
+                  val existingKw = prefs.getString("custom_blocked_sites", "netflix.com, twitch.tv, discord.com") ?: ""
+                  shieldCard.addView(TextView(this).apply {
+                      text = "Blocked 24/7: YouTube, Instagram, Reddit, X, Adult Sites${if (existingKw.isNotBlank()) ", $existingKw" else ""}"
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                      setTextColor(Color.parseColor("#94A3B8"))
+                      setPadding(dp(4), dp(8), dp(4), dp(4))
+                  })
+
+                  val kwIn = editBox("Add extra keyword to permanently block (cannot be removed)")
                   shieldCard.addView(kwIn)
-                  shieldCard.addView(secBtn("Save Custom Blocked Keywords") {
-                      prefs.edit().putString("custom_blocked_sites", kwIn.text.toString()).apply()
-                      Toast.makeText(this, "Saved! Chrome opens freely and blocks only these keywords.", Toast.LENGTH_SHORT).show()
+                  shieldCard.addView(secBtn("＋ Permanently Add Blocked Keyword") {
+                      val added = kwIn.text.toString().trim().lowercase()
+                      if (added.length >= 3) {
+                          val merged = if (existingKw.isBlank()) added else "$existingKw, $added"
+                          prefs.edit().putString("custom_blocked_sites", merged).apply()
+                          Toast.makeText(this, "Permanently added '$added' to blocklist!", Toast.LENGTH_SHORT).show()
+                          renderScreen(false, true)
+                      } else {
+                          Toast.makeText(this, "Enter at least 3 characters.", Toast.LENGTH_SHORT).show()
+                      }
                   })
                   contentCol.addView(shieldCard)
-
                   val lockCard = cardBox()
                   lockCard.addView(badgeLabel("🔒 HARDCORE FOCUS LOCKDOWN (1H – 5H)", "#F59E0B"))
                   val now = System.currentTimeMillis()
