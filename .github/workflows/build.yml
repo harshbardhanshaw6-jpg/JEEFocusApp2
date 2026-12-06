@@ -115,11 +115,11 @@ jobs:
           cat << 'EOF' > app/src/main/res/xml/accessibility_service_config.xml
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewLongClicked|typeViewSelected|typeViewClicked"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagReportViewIds"
+              android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
               android:canRetrieveWindowContent="true"
-              android:notificationTimeout="120" />
+              android:notificationTimeout="100" />
           EOF
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
@@ -209,6 +209,8 @@ jobs:
           class FocusAccessibilityService : AccessibilityService() {
               private var unlockReceiver: BroadcastReceiver? = null
               private var lastBlockedTime = 0L
+              private var lastPopupDismissTime = 0L
+              private var lastJeeLauncherTouchMs = 0L
               private var serviceStartTime = 0L
 
               private val blockedNativeApps = setOf(
@@ -267,40 +269,85 @@ jobs:
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-                  val pkg = event?.packageName?.toString() ?: return
+                  if (event == null) return
+                  val pkg = event.packageName?.toString()?.lowercase() ?: return
                   val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                   if (kg?.isKeyguardLocked == false) checkMorningQuote(this)
 
-                  if (pkg == applicationContext.packageName || pkg.contains("inputmethod") ||
-                      pkg.contains("keyboard") || pkg.contains("launcher") ||
-                      pkg.contains("permissioncontroller") || pkg.contains("systemui")) return
+                  if (pkg == applicationContext.packageName.lowercase() ||
+                      pkg.contains("inputmethod") ||
+                      pkg.contains("keyboard") ||
+                      pkg.contains("permissioncontroller") ||
+                      pkg.contains("systemui")
+                  ) return
 
-                  // 1. Anti-Tamper Protection (starts 3 seconds after enabling Accessibility)
-                  if (System.currentTimeMillis() - serviceStartTime > 3000L &&
-                      (pkg.contains("settings") || pkg.contains("installer") ||
-                       pkg.contains("appdetail") || pkg.contains("safecenter") ||
-                       pkg.contains("securitycenter"))
-                  ) {
+                  val armed = (System.currentTimeMillis() - serviceStartTime) > 4000L
+
+                  // 1. Home Screen Long-Press Popup Protection (Screen 1)
+                  val isLauncher = pkg.contains("launcher") || pkg.contains("trebuchet") || pkg.contains("quickstep")
+                  if (isLauncher) {
+                      if (!armed) return
+                      val directTxt = getEventDirectText(event)
+                      if (isJeeMentioned(directTxt) &&
+                          (event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED ||
+                           event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED ||
+                           event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+                      ) {
+                          lastJeeLauncherTouchMs = System.currentTimeMillis()
+                          if (event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+                              dismissHomePopup()
+                              return
+                          }
+                      }
+
+                      val root = rootInActiveWindow
+                      if (root != null) {
+                          val sb = StringBuilder()
+                          collectWindowText(root, sb, 0)
+                          val winTxt = sb.toString()
+                          val isHomePopup = winTxt.contains("uninstall") &&
+                                  (winTxt.contains("app info") || winTxt.contains("app lock") || winTxt.contains("edit"))
+                          val recentJeePress = (System.currentTimeMillis() - lastJeeLauncherTouchMs) < 3500L
+                          if (isHomePopup && (recentJeePress || isJeeMentioned(winTxt))) {
+                              dismissHomePopup()
+                              return
+                          }
+                      }
+                      return
+                  }
+
+                  // 2. Settings App Info, Uninstall Dialog & Accessibility Anti-Tamper (Screen 2)
+                  val isSystemOrInstaller = pkg.contains("settings") ||
+                          pkg.contains("installer") ||
+                          pkg.contains("package") ||
+                          pkg.contains("appmanager") ||
+                          pkg.contains("appdetail") ||
+                          pkg.contains("oplus") ||
+                          pkg.contains("coloros") ||
+                          pkg.contains("heytap") ||
+                          pkg.contains("safecenter") ||
+                          pkg.contains("security")
+
+                  if (armed && isSystemOrInstaller) {
                       val root = rootInActiveWindow
                       if (root != null) {
                           val sb = StringBuilder()
                           collectWindowText(root, sb, 0)
                           val txt = sb.toString()
-                          val mentionsApp = txt.contains("jee focus shield") ||
-                                  txt.contains("jee ascend") ||
-                                  txt.contains("com.harsh.jeeprep.tracker")
-                          val tamperAction = txt.contains("force stop") ||
+                          val isProtectedPage = txt.contains("app info") ||
+                                  txt.contains("force stop") ||
                                   txt.contains("uninstall") ||
-                                  txt.contains("shortcut") ||
+                                  txt.contains("storage usage") ||
                                   txt.contains("clear data") ||
                                   txt.contains("clear storage") ||
                                   txt.contains("turn off") ||
                                   txt.contains("deactivate") ||
                                   txt.contains("stop service") ||
-                                  txt.contains("use jee focus")
-                          if (mentionsApp && tamperAction) {
+                                  txt.contains("use jee focus") ||
+                                  txt.contains("shortcut")
+                          if (isJeeMentioned(txt) && isProtectedPage) {
                               performGlobalAction(GLOBAL_ACTION_BACK)
-                              redirectHome("24/7 JEE Lock Active: Cannot disable or uninstall!")
+                              redirectHome("24/7 JEE Lock: Cannot open App Info or Uninstall JEE Ascend!")
                               return
                           }
                       }
@@ -309,7 +356,7 @@ jobs:
                   val p = getSharedPreferences("jee_ascend_user_db_v5", Context.MODE_PRIVATE)
                   val focusActive = p.getLong("focus_end_ms", 0L) > System.currentTimeMillis()
 
-                  // 2. Hardcore Focus Timer (1h-5h): Only Phone Calls & JEE Ascend allowed
+                  // 3. Hardcore Focus Timer (1h-5h): Only Phone Calls & JEE Ascend allowed
                   if (focusActive) {
                       val isCall = callPackages.contains(pkg) || pkg.contains("dialer") ||
                               pkg.contains("incall") || pkg.contains("telecom") || pkg.contains("phone")
@@ -319,7 +366,7 @@ jobs:
                       }
                   }
 
-                  // 3. Permanent 24/7 Social & Adult Blocker (Always ON, cannot be toggled off)
+                  // 4. Permanent 24/7 Social & Adult Blocker (Chrome Allowed; Blocks Restricted Keywords)
                   if (blockedNativeApps.contains(pkg)) {
                       redirectHome("24/7 JEE Lock: Distracting app blocked!")
                       return
@@ -343,8 +390,44 @@ jobs:
                   }
               }
 
+              private fun isJeeMentioned(txt: String): Boolean {
+                  return txt.contains("jee ascend") ||
+                          txt.contains("jee focus shield") ||
+                          txt.contains("com.harsh.jeeprep.tracker")
+              }
+
+              private fun getEventDirectText(event: AccessibilityEvent): String {
+                  val sb = StringBuilder()
+                  event.text?.forEach { sb.append(it.toString().lowercase()).append(' ') }
+                  event.contentDescription?.let { sb.append(it.toString().lowercase()).append(' ') }
+                  try {
+                      val src = event.source
+                      if (src != null) {
+                          src.text?.let { sb.append(it.toString().lowercase()).append(' ') }
+                          src.contentDescription?.let { sb.append(it.toString().lowercase()).append(' ') }
+                          for (i in 0 until src.childCount) {
+                              val ch = src.getChild(i)
+                              ch?.text?.let { sb.append(it.toString().lowercase()).append(' ') }
+                              ch?.contentDescription?.let { sb.append(it.toString().lowercase()).append(' ') }
+                          }
+                      }
+                  } catch (_: Exception) {}
+                  return sb.toString()
+              }
+
+              private fun dismissHomePopup() {
+                  val now = System.currentTimeMillis()
+                  if (now - lastPopupDismissTime < 900L) return
+                  lastPopupDismissTime = now
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      Toast.makeText(applicationContext, "24/7 JEE Lock: Cannot select or uninstall JEE Ascend!", Toast.LENGTH_SHORT).show()
+                  }, 180)
+              }
+
               private fun collectWindowText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
-                  if (node == null || depth > 12 || sb.length > 4000) return
+                  if (node == null || depth > 16 || sb.length > 6000) return
                   node.text?.let { sb.append(it.toString().lowercase()).append(' ') }
                   node.contentDescription?.let { sb.append(it.toString().lowercase()).append(' ') }
                   for (i in 0 until node.childCount) {
